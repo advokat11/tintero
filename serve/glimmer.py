@@ -7,7 +7,7 @@ import threading
 
 from serve.frontend import ChatTemplate, Event, OutputParser, ToolCall, _arg_value
 
-CALLS = "<atem:function_calls>"
+CALLS_END = "</atem:function_calls>"
 ENDINGS = ("<|eom|>", "<|eot|>", "<|end_of_text|>")
 INVOKE = re.compile(r'<atem:invoke name="([^"]*)">(.*?)</atem:invoke>(?=\s*(?:<atem:invoke name="|</atem:function_calls>\s*\Z|\Z))', re.S)
 # Values can quote closing tags, so each element ends only where its sibling or the parent's end follows.
@@ -55,12 +55,10 @@ class GlimmerParser(OutputParser):
         super().__init__(tools=tools)
         self.agent = bool(tools)
         self.header = True
-        self.inline = False
 
     def _calls(self, body):
         invokes = INVOKE.findall(body)
-        # Text can quote the format. Only a declared tool makes it a call there.
-        if not invokes or self.inline and any(html.unescape(name) not in self.schemas for name, _ in invokes):
+        if not invokes:
             self.malformed.append(body)
             return [Event("content", body)]
         events = []
@@ -91,18 +89,10 @@ class GlimmerParser(OutputParser):
                 else:
                     self.state = "reasoning"
                 self.header = False
-                self.inline = False
-            if self.agent and self.state == "content" and CALLS in self.buf:
-                # The model sometimes writes a call inside a message instead of addressing the tool.
-                text, _, rest = self.buf.partition(CALLS)
-                if not any(tag in text for tag in ENDINGS):
-                    if text:
-                        events.append(Event("content", text))
-                    self.buf, self.state, self.inline = CALLS + rest, "call", True
             at = min((self.buf.index(tag) for tag in ENDINGS if tag in self.buf), default=-1)
             if self.state == "call" and at < 0:
                 break  # a call goes out whole
-            end = at if at >= 0 else len(self.buf) - self._hold(self.buf, ENDINGS + (CALLS,) * self.agent)
+            end = at if at >= 0 else len(self.buf) - self._hold(self.buf, ENDINGS)
             if self.state == "call":
                 events += self._calls(self.buf[:end])
             elif end and (self.state == "content" or self.agent):
@@ -116,10 +106,13 @@ class GlimmerParser(OutputParser):
         return events
 
     def finish(self):
-        # A call cut off by the token limit must not run. Show it as text.
-        cut = self.state == "call" and not self.header and self.buf
+        # The server stops at <|eot|> without feeding it, so the turn's last call ends here.
+        body = self.buf if self.state == "call" and not self.header else ""
         self.buf = ""
-        return [Event("content", cut)] if cut else []
+        if body.rstrip().endswith(CALLS_END):
+            return self._calls(body)
+        # A call cut off by the token limit must not run. Show it as text.
+        return [Event("content", body)] if body else []
 
 
 def run_server(args, tokenizer, template):

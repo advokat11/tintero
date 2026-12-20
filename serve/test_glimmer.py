@@ -47,13 +47,15 @@ class GlimmerText(unittest.TestCase):
             calls = [e.call for e in events if e.kind == "tool_call"]
             self.assertEqual([(c.name, c.arguments) for c in calls],
                              [("write", {"path": "7", "n": 7, "text": ' a </atem:parameter> "b"\n'})] * 2)
-        for name, expected in (("write", 1), ("other", 0)):
-            inline = " to=commentary<|message|>Now" + call.replace('"write"', f'"{name}"') + "<|eot|>"
-            for i in range(len(inline)+1):
-                parser = GlimmerParser(tools)
-                events = parser.feed(inline[:i]) + parser.feed(inline[i:]) + parser.finish()
-                self.assertEqual(len([e for e in events if e.kind == "tool_call"]), expected)
-                self.assertEqual("".join(e.text for e in events), "Now" + call.replace('"write"', f'"{name}"') * (not expected))
+        # The server stops at the end token without passing it to the parser.
+        tokenizer = ByteTokenizer()
+        service = Service(MockEngine(tokenizer, reply), tokenizer, self.template, "glimmer")
+        service.loop_guard = False
+        for text in (reply, reply.removesuffix("<|eot|>")):
+            service.engine = MockEngine(tokenizer, text)
+            events = [e for kind, e in service.run([1], True, tools, 2000, {}, threading.Event()) if kind == "event"]
+            self.assertEqual(len([e for e in events if e.kind == "tool_call"]), 2)
+            self.assertNotIn("atem", "".join(e.text for e in events))
         invoke = call[call.index("<atem:invoke"):call.index("</atem:function_calls>")]
         double = " to=write<|message|>" + call.replace(invoke, invoke * 2) + "<|eot|>"
         self.assertEqual([e.call.arguments["n"] for e in GlimmerParser(tools).feed(double)], [7, 7])
