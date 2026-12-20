@@ -7,8 +7,10 @@ import threading
 
 from serve.frontend import ChatTemplate, Event, OutputParser, ToolCall, _arg_value
 
-INVOKE = re.compile(r'<atem:invoke name="([^"]*)">(.*)</atem:invoke>', re.S)
-# A value can quote the closing tag, so it ends only where another parameter or the end of the call follows.
+CALLS = "<atem:function_calls>"
+ENDINGS = ("<|eom|>", "<|eot|>", "<|end_of_text|>")
+INVOKE = re.compile(r'<atem:invoke name="([^"]*)">(.*?)</atem:invoke>(?=\s*(?:<atem:invoke name="|</atem:function_calls>\s*\Z|\Z))', re.S)
+# Values can quote closing tags, so each element ends only where its sibling or the parent's end follows.
 PARAMETER = re.compile(r'<atem:parameter name="([^"]*)">(.*?)</atem:parameter>(?=\s*(?:<atem:parameter name="|\Z))', re.S)
 
 
@@ -53,19 +55,24 @@ class GlimmerParser(OutputParser):
         super().__init__(tools=tools)
         self.agent = bool(tools)
         self.header = True
+        self.inline = False
 
-    def _call(self, body):
-        invoke = INVOKE.search(body)
-        if not invoke:
+    def _calls(self, body):
+        invokes = INVOKE.findall(body)
+        # Text can quote the format. Only a declared tool makes it a call there.
+        if not invokes or self.inline and any(html.unescape(name) not in self.schemas for name, _ in invokes):
             self.malformed.append(body)
-            return Event("content", body)
-        name = html.unescape(invoke[1])
-        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
-        args = {}
-        for key, value in PARAMETER.findall(invoke[2]):
-            key = html.unescape(key)
-            args[key] = _arg_value(value, (props.get(key) or {}).get("type"))
-        return Event("tool_call", call=ToolCall(name=name, arguments=args))
+            return [Event("content", body)]
+        events = []
+        for name, parameters in invokes:
+            name = html.unescape(name)
+            props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+            args = {}
+            for key, value in PARAMETER.findall(parameters):
+                key = html.unescape(key)
+                args[key] = _arg_value(value, (props.get(key) or {}).get("type"))
+            events.append(Event("tool_call", call=ToolCall(name=name, arguments=args)))
+        return events
 
     def feed(self, delta):
         self.buf += delta
@@ -84,13 +91,20 @@ class GlimmerParser(OutputParser):
                 else:
                     self.state = "reasoning"
                 self.header = False
-            endings = ("<|eom|>", "<|eot|>", "<|end_of_text|>")
-            at = min((self.buf.index(tag) for tag in endings if tag in self.buf), default=-1)
+                self.inline = False
+            if self.agent and self.state == "content" and CALLS in self.buf:
+                # The model sometimes writes a call inside a message instead of addressing the tool.
+                text, _, rest = self.buf.partition(CALLS)
+                if not any(tag in text for tag in ENDINGS):
+                    if text:
+                        events.append(Event("content", text))
+                    self.buf, self.state, self.inline = CALLS + rest, "call", True
+            at = min((self.buf.index(tag) for tag in ENDINGS if tag in self.buf), default=-1)
             if self.state == "call" and at < 0:
                 break  # a call goes out whole
-            end = at if at >= 0 else len(self.buf) - self._hold(self.buf, endings)
+            end = at if at >= 0 else len(self.buf) - self._hold(self.buf, ENDINGS + (CALLS,) * self.agent)
             if self.state == "call":
-                events.append(self._call(self.buf[:end]))
+                events += self._calls(self.buf[:end])
             elif end and (self.state == "content" or self.agent):
                 events.append(Event(self.state, self.buf[:end]))
             self.buf = self.buf[end:]

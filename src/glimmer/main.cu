@@ -211,6 +211,11 @@ struct Engine {
         float* output;
     };
 
+#ifdef STRATA_USE_HIP
+    static constexpr int shared_heads = 1;
+#else
+    static constexpr int shared_heads = 4;
+#endif
     cudaStream_t stream = nullptr;
     const int* position = nullptr;
 #ifdef STRATA_USE_HIP
@@ -444,7 +449,9 @@ struct Engine {
                     true, proposing, tree, position);
             } else
 #endif
-                attend<<<dim3(queries / head, n), dim3(32, 8), 0, stream>>>(
+                // The target and the draft share each KV head between at least four query
+                // heads. Reading it once for all four dominates long prompt speed on CUDA.
+                attend<shared_heads><<<dim3(queries / head / shared_heads, n), dim3(32, 8), 0, stream>>>(
                     q.p, model.cache.p + l.cache, proposing ? nullptr : gate.p, attention.p, pos, l.capacity, l.k.rows,
                     l.local, proposing, tree, position);
             linear(model, l.out, attention.p, tmp.p, n);
