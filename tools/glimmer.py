@@ -1,7 +1,9 @@
 """Run a text prompt or compare native Glimmer and llama-server on the same token IDs."""
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 import subprocess
 import time
@@ -116,6 +118,8 @@ def main(argv=None, prog=None):
     parser.add_argument("--port", type=int)
     parser.add_argument("--save", type=Path, help="benchmark JSON including input and output token IDs")
     args = parser.parse_args(argv)
+    # Windows needs the .exe suffix and does not launch a relative path with forward slashes.
+    args.exe = os.path.abspath(shutil.which(args.exe) or args.exe)
     if args.port is None:
         args.port = 8085 if args.serve else 18089
     if not 1 <= args.context <= 1048576:

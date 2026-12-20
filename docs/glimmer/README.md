@@ -1,8 +1,8 @@
 # Muse Glimmer 1.5 30B
 
-This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM and needs additional space for the KV cache and working buffers.
+This experimental engine runs greedy text chat on one GPU with CUDA or HIP. It uses [Meta's INT4 GGUF and optional DFlash-2 companion](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa). The two downloads total 17.57 GB. The model stays in VRAM when it fits, with additional space for the KV cache and working buffers. Otherwise [part of it moves to system memory](#16-gb-cards).
 
-The source build has its own target. The guided installer does not install Glimmer. Only the Meta Q4_K layout is supported. Mixed Q4_K_M weights, tools, images, video, sampling and concurrent decode are outside this first implementation.
+The source build has its own target. The guided installer does not install Glimmer. HIP builds support only the Meta Q4_K layout. CUDA builds also read mixed files made of IQ3_S, Q4_K, Q5_K and Q6_K matrices. Images, video, sampling and concurrent decode are outside this first implementation.
 
 ## Build and run
 
@@ -32,13 +32,45 @@ curl -sS http://127.0.0.1:8085/v1/chat/completions \
   -d '{"model":"glimmer","messages":[{"role":"user","content":"Name the capital of France."}],"temperature":0,"max_tokens":512,"stream":true}'
 ```
 
+## Tool calls
+
+The chat API accepts function tools and returns `tool_calls`. Each call arrives whole, once the model has finished writing it. Requests with tools also return the model's reasoning and its messages between calls. `tool_choice` supports `auto` and `none`.
+
+## 16 GB cards
+
+Before loading, the engine compares the model with the free VRAM. If it does not fit, weights move to pinned system memory in this order: the token embedding, the draft's selector tables, then whole target layers from the last one down. The first two are read a few rows at a time and had no measurable cost. Each spilled INT4 layer crosses PCIe on every pass, about 23 ms over PCIe 4.0 x8. The engine prints what it moved. Output does not change.
+
+Set `TINTERO_GLIMMER_RESERVE_MB` to change how much VRAM stays free (512 by default, 1536 on Windows with a draft). Windows does not subtract the memory of other programs, so raise this value if the speed drops or varies between runs.
+
+On a 16 GB card, a 3-bit file leaves room for the whole target and the draft. `IQ3_M`-style files with IQ3_S matrices work. Files with IQ3_XXS, IQ4_XS or Q3_K matrices are rejected at load. The draft still has to be Meta's INT4 GGUF. Meta trained the model for its INT4 weights, so expect lower quality from 3-bit files.
+
+These runs used an RTX 5060 Ti 16 GB on Windows 11 with CUDA 13.5, context 8192 and the benchmark below. A desktop was using 1.6 to 2.4 GB of VRAM. Target-only and speculative output matched token for token for each file.
+
+| Weights | Target only (tokens/s) | DFlash-2 width 15 (tokens/s) |
+| --- | ---: | ---: |
+| Meta INT4 Q4_K | 12.9 | 14.7 |
+| IQ3_S with a Q6_K output | 27.4 | 69.7 |
+
+## Windows
+
+Install Visual Studio 2022 with the C++ tools, the CUDA Toolkit, CMake and Ninja. Run the following from an x64 Native Tools prompt. Use a short folder path because the compiler rejects object paths longer than 250 characters. `120` targets the RTX 50 series, `89` the RTX 40 series and `86` the RTX 30 series.
+
+```bat
+cmake -S . -B build -G Ninja -DTINTERO_ENABLE_CUDA=ON -DTINTERO_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target tintero-glimmer glimmer_kernels_test
+build\glimmer_kernels_test.exe
+python tintero.py glimmer MODEL.gguf --serve --draft DRAFT.gguf --width 15
+```
+
+Cancelling a request does not stop generation on Windows. It ends at the token limit.
+
 ## Resident prompt reuse
 
 The server keeps one in-memory checkpoint of the most recent prompt. It compares token IDs after chat formatting. A repeat restores the checkpoint and the first prediction, then generates the rest of the answer normally. A continuation or edit reuses complete prefill blocks from the common prefix. The engine reprocesses a partial block so its attention shape matches a cold run. Generated tokens are not part of this checkpoint.
 
 Global attention keeps its prefix in place. The engine saves the target and optional draft sliding-window rings before decoding can overwrite them. This costs about 83 MiB of extra VRAM without DFlash or 125 MiB with it, independent of prompt length. If the checkpoint allocation fails or an edit needs evicted history, the server runs a cold prefill. Cancelling during prefill preserves the completed blocks for a retry.
 
-The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds have not run it yet, so there it starts only with `TINTERO_GLIMMER_REUSE=1`. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
+The checkpoint belongs to the engine process and is shared across its requests. Restarting clears it. Reuse is on by default in HIP builds, where it was verified. CUDA builds start it only with `TINTERO_GLIMMER_REUSE=1`. The verification tool below passed on an RTX 5060 Ti with DFlash width 15. Set `TINTERO_GLIMMER_NO_REUSE=1` before starting the server to disable reuse, for example on a shared endpoint where matching-prefix timing could reveal information. One-shot prompts, logit dumps and the regular benchmarks keep their cold behavior.
 
 The chat API reports `usage.prompt_tokens_details.cached_tokens` and `timings.cache_n`. Start the native verification tool with the same model variables as above. It compares responses with cold controls and tests repeated prompts, extensions, edits, truncation and unrelated inputs.
 

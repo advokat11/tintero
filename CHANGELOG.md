@@ -5,6 +5,7 @@ Unreleased. `VERSION` holds the number of the latest release.
 
 ## Unreleased
 
+- Run Muse Glimmer 1.5 on 16 GB NVIDIA cards and build it on Windows. CUDA builds read IQ3_S, Q5_K and Q6_K matrices as well as Q4_K, and move weights that don't fit in VRAM to system memory. The chat API now supports tool calls. [Glimmer](docs/glimmer/README.md#16-gb-cards).
 - `start_unloaded` (`--start-unloaded`): the server listens without loading the model, and the first generation request loads it. With `idle_unload_s`, one always-running server can replace socket activation, and polling `/health`, `/metrics` or the web app never loads the model. Idle unload now also ends the vision encoder. [Settings](docs/SETTINGS.md#loading-the-model-on-demand).
 - Try suffix speculation on single-stream Qwen4 text without draft weights. Set `TINTERO_QWEN4_MTP=0` and `TINTERO_QWEN4_SUFFIX_ONLY=1` and omit `--draft`.
 - Reuse Inkling text prefixes from host RAM and switch live LoRA adapters with continuous batching. CUDA also supports paged global FP8 and FP4 KV.

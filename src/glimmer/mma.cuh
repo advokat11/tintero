@@ -146,14 +146,11 @@ template <int J> __device__ __forceinline__ float2 factors(uint4 h) {
     return make_float2(__half2float(__ushort_as_half(h.x)) * s, __half2float(__ushort_as_half(h.x >> 16)) * m);
 }
 
+// Weights are s.x * a - s.y for each of the two rows held by a lane.
 template <int N, int J>
-__device__ __forceinline__ void accumulate(float (&sum)[N > 8 ? N / 8 : 1][4], uint4 words, uint4 low, uint4 high,
-                                           const int8_t* x, const Scale<N>* ds, int k, int b, int lane) {
-    constexpr int shift = (J % 2) * 4;
-    constexpr uint32_t mask = 0x0f0f0f0f;
-    const uint32_t a[] = {(words.x >> shift) & mask, (words.y >> shift) & mask, (words.z >> shift) & mask,
-                          (words.w >> shift) & mask};
-    const float2 s[] = {factors<J>(low), factors<J>(high)};
+__device__ __forceinline__ void accumulate_words(float (&sum)[N > 8 ? N / 8 : 1][4], const uint32_t (&a)[4],
+                                                 const float2 (&s)[2], const int8_t* x, const Scale<N>* ds, int k,
+                                                 int b, int lane) {
 #pragma unroll
     for (int t = 0; t < (N > 8 ? N / 8 : 1); ++t) {
         const int idx = (t * (k / 32) + 8 * b + J) * (N == 1 ? 1 : 8);
@@ -182,6 +179,17 @@ __device__ __forceinline__ void accumulate(float (&sum)[N > 8 ? N / 8 : 1][4], u
             }
         }
     }
+}
+
+template <int N, int J>
+__device__ __forceinline__ void accumulate(float (&sum)[N > 8 ? N / 8 : 1][4], uint4 words, uint4 low, uint4 high,
+                                           const int8_t* x, const Scale<N>* ds, int k, int b, int lane) {
+    constexpr int shift = (J % 2) * 4;
+    constexpr uint32_t mask = 0x0f0f0f0f;
+    const uint32_t a[] = {(words.x >> shift) & mask, (words.y >> shift) & mask, (words.z >> shift) & mask,
+                          (words.w >> shift) & mask};
+    const float2 s[] = {factors<J>(low), factors<J>(high)};
+    accumulate_words<N, J>(sum, a, s, x, ds, k, b, lane);
 }
 
 struct Projections {
@@ -352,12 +360,19 @@ __global__ __launch_bounds__(512, 2) void gate_up_pack(const PackedTile* gate, c
 }
 #endif
 
+#ifndef STRATA_USE_HIP
+} // namespace glimmer
+#include "quants.cuh"
+namespace glimmer {
+#endif
+
 // Every tile size uses the same four K splits and FP32 sum order so
 // verification agrees with greedy decoding. Consecutive CTAs reuse the
 // same weights across prompt chunks. Wider tiles need more registers.
 // Streaming schedules use a single token tile. The packed matrix is read once,
 // so keep the cache available for quantized activations and their scales.
-template <int N, ProjectionSchedule Schedule = ProjectionSchedule::Default>
+// Type is the GGUF tensor type of every part (12 = Q4_K).
+template <int N, ProjectionSchedule Schedule = ProjectionSchedule::Default, int Type = 12>
 __global__ __launch_bounds__(128, (N > 32   ? 3
                                    : N > 16 ? 4
                                             : 8)) void projection(const __grid_constant__ Projections jobs,
@@ -415,6 +430,13 @@ __global__ __launch_bounds__(128, (N > 32   ? 3
     const int blocks = k / 256;
     float sum[tiles][4] = {};
     for (int b = warp; b < blocks; b += 4) {
+#ifndef STRATA_USE_HIP
+        if constexpr (Type != 12) {
+            accumulate_tile<N, Type>(sum, reinterpret_cast<const Tile<Type>*>(w)[tile_id * blocks + b], x, ds, k, b,
+                                     lane);
+            continue;
+        }
+#endif
         const auto& tile = w[tile_id * blocks + b];
         const uint4 lo = stream(&tile.header[lane / 4]), hi = stream(&tile.header[lane / 4 + 8]);
         auto pair = [&]<int P>() {

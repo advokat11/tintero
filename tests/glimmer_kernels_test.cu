@@ -137,6 +137,109 @@ void test_projection(int cols) {
     check_group.operator()<64>();
 }
 
+#ifndef STRATA_USE_HIP
+// Scalar decoders written from the GGUF block layouts, independent of the tiles.
+float block_weight(int type, const uint8_t* b, int i) {
+    auto f16 = [&](int at) {
+        half h;
+        memcpy(&h, b + at, 2);
+        return __half2float(h);
+    };
+    const int g = i / 32, j = i % 32;
+    if (type == 21) {
+        const int k = i / 4;
+        const uint32_t grid = qwen4::iq_lowbit::h_iq3s_grid[b[2 + k] + 256 * (b[66 + k / 8] >> (k % 8) & 1)];
+        const int value = grid >> (8 * (i % 4)) & 255;
+        return f16(0) * (1 + 2 * (b[106 + g / 2] >> (4 * (g % 2)) & 15)) * (b[74 + i / 8] >> (i % 8) & 1 ? -value : value);
+    }
+    if (type == 13) {
+        const auto* s = b + 4;
+        const int scale = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | (s[g - 4] >> 6 << 4);
+        const int low = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | (s[g] >> 6 << 4);
+        const int q = (b[48 + g / 2 * 32 + j] >> (4 * (g % 2)) & 15) + 16 * (b[16 + j] >> g & 1);
+        return f16(0) * scale * q - f16(2) * low;
+    }
+    const int h = i / 128, r = g % 4;
+    const int q = (b[64 * h + r % 2 * 32 + j] >> (r / 2 * 4) & 15) + 16 * (b[128 + 32 * h + j] >> (2 * r) & 3);
+    return f16(208) * int8_t(b[192 + i / 16]) * (q - 32);
+}
+
+template <int Type> void test_mixed(int cols) {
+    constexpr int rows = 32, tokens = 64;
+    constexpr size_t bytes = sizeof(Tile<Type>) / 16;
+    const int blocks = cols / 256;
+    Managed<uint8_t> weights(rows * blocks * bytes);
+    Managed<Tile<Type>> packed(rows / 16 * blocks);
+    Managed<float> input(tokens * cols), actual(tokens * rows);
+    Managed<int8_t> quant(tokens * cols);
+    Managed<float2> ds(tokens * cols / 32);
+    std::mt19937 gen(91);
+    for (size_t i = 0; i < rows * blocks * bytes; ++i) weights.p[i] = gen() & 255;
+    for (int i = 0; i < rows * blocks; ++i) {
+        const half scale = 0.001f, bias = 0.002f;
+        memcpy(weights.p + i * bytes + (Type == 14 ? 208 : 0), &scale, 2);
+        if (Type == 13) memcpy(weights.p + i * bytes + 2, &bias, 2);
+    }
+    for (int i = 0; i < cols * tokens; ++i) input.p[i] = (int(gen() % 2001) - 1000) * 0.001f;
+    pack_tile<Type><<<rows / 16 * blocks, 32>>>(weights.p, packed.p, blocks);
+    std::vector<float> first;
+    auto run = [&]<int N>() {
+        for (int t = 0; t < tokens; t += N) {
+            Projections jobs{};
+            jobs.count = 1;
+            jobs.parts[0] = {reinterpret_cast<PackedTile*>(packed.p), actual.p + t * rows, rows};
+            auto* factors = reinterpret_cast<Scale<N>*>(ds.p);
+            pack_input<N><<<N * cols / 128, dim3(32, 4)>>>(input.p + t * cols, quant.p, factors, cols / 32, N);
+            projection<N, ProjectionSchedule::Default, Type><<<rows / 16, dim3(32, 4)>>>(jobs, quant.p, factors, cols, 1);
+            check(cudaDeviceSynchronize());
+        }
+        if (first.empty()) first.assign(actual.p, actual.p + tokens * rows);
+        else if (!std::equal(first.begin(), first.end(), actual.p))
+            throw std::runtime_error("type " + std::to_string(Type) + " depends on the tile size");
+    };
+    run.template operator()<64>();
+    for (int r = 0; r < rows; ++r) {
+        std::vector<double> row(cols);
+        double norm = 0;
+        for (int i = 0; i < cols; ++i) {
+            row[i] = block_weight(Type, weights.p + (r * blocks + i / 256) * bytes, i % 256);
+            norm += row[i] * row[i];
+        }
+        for (int t = 0; t < tokens; ++t) {
+            double sum = 0;
+            for (int i = 0; i < cols; ++i) sum += row[i] * input.p[t * cols + i];
+            // Q8_1 rounds each activation by at most 1/254 of the group's maximum.
+            if (!(std::abs(sum - first[t * rows + r]) < 6 * std::sqrt(norm / 12) / 127 + 1e-3))
+                throw std::runtime_error("type " + std::to_string(Type) + " differs from the scalar reference: " +
+                                         std::to_string(sum) + " vs " + std::to_string(first[t * rows + r]));
+        }
+    }
+    run.template operator()<1>();
+    run.template operator()<8>();
+    run.template operator()<16>();
+    run.template operator()<32>();
+}
+
+void test_embedding() {
+    constexpr int bytes = width / 256 * 110;
+    Managed<uint8_t> weights(3 * bytes);
+    Managed<int> ids(2);
+    Managed<float> actual(2 * width);
+    std::mt19937 gen(17);
+    for (int i = 0; i < 3 * bytes; ++i) weights.p[i] = gen() & 255;
+    const half scale = 0.001f;
+    for (int i = 0; i < 3 * width / 256; ++i) memcpy(weights.p + i * 110, &scale, 2);
+    ids.p[0] = 2;
+    ids.p[1] = 1;
+    embed_iq3_s<<<dim3(width / 256, 2), 256>>>(weights.p, ids.p, actual.p);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < 2 * width; ++i) {
+        const auto* b = weights.p + ids.p[i / width] * bytes + i % width / 256 * 110;
+        if (std::abs(actual.p[i] - block_weight(21, b, i % 256)) > 1e-6f) throw std::runtime_error("IQ3_S embedding differs");
+    }
+}
+#endif
+
 Tree branching_tree() {
     Transitions lattice{};
     for (int d = 0; d < batch; ++d)
@@ -485,6 +588,14 @@ int main(int argc, char** argv) try {
         return 0;
     }
     for (int cols : {256, 4096, width, ffn, taps * width}) test_projection(cols);
+#ifndef STRATA_USE_HIP
+    for (int cols : {256, 4096, width, ffn}) {
+        test_mixed<13>(cols);
+        test_mixed<14>(cols);
+        test_mixed<21>(cols);
+    }
+    test_embedding();
+#endif
     test_window();
 #ifdef STRATA_USE_HIP
     test_rms_residual();

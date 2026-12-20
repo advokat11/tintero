@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from serve.frontend import effort_kwargs
-from serve.glimmer import GlimmerParser, GlimmerTemplate
+from serve.glimmer import GlimmerParser, GlimmerTemplate, name_tool_results
 from serve.server import ByteTokenizer, MockEngine, Service
 
 
@@ -19,8 +19,6 @@ class GlimmerText(unittest.TestCase):
             self.assertEqual(self.template.render([{"content": "Hi"}], **effort_kwargs(level)),
                              f"<bos>{level}:Hi")
         with self.assertRaises(ValueError):
-            self.template.render([], tools=[{"name": "example"}])
-        with self.assertRaises(ValueError):
             self.template.render([], enable_thinking=False)
 
     def test_segment_boundaries(self):
@@ -31,6 +29,33 @@ class GlimmerText(unittest.TestCase):
             events = parser.feed(reply[:i]) + parser.feed(reply[i:]) + parser.finish()
             self.assertEqual("".join(e.text for e in events), "42")
             self.assertTrue(all(e.kind == "content" for e in events))
+
+    def test_tool_calls(self):
+        tools = [{"name": "write", "parameters": {"properties": {"path": {"type": "string"}, "n": {"type": "integer"},
+                                                                 "text": {"type": "string"}}}}]
+        call = ('<atem:function_calls>\n<atem:invoke name="write">\n<atem:parameter name="path">7</atem:parameter>\n'
+                '<atem:parameter name="n">7</atem:parameter>\n<atem:parameter name="text"> a </atem:parameter> "b"\n'
+                '</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        reply = (" to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>Writing"
+                 f"<|eom|><|start|>assistant to=write<|message|>{call}<|eom|>"
+                 f"<|start|>assistant to=write<|message|>{call}<|eot|>")
+        for i in range(len(reply)+1):
+            parser = GlimmerTemplate.output_parser(tools)
+            events = parser.feed(reply[:i]) + parser.feed(reply[i:]) + parser.finish()
+            text = {k: "".join(e.text for e in events if e.kind == k) for k in ("reasoning", "content")}
+            self.assertEqual(text, {"reasoning": "plan", "content": "Writing"})
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual([(c.name, c.arguments) for c in calls],
+                             [("write", {"path": "7", "n": 7, "text": ' a </atem:parameter> "b"\n'})] * 2)
+        parser = GlimmerParser(tools)
+        events = parser.feed(reply[:reply.index("</atem:invoke>")]) + parser.finish()
+        self.assertFalse([e for e in events if e.kind == "tool_call"])
+
+    def test_tool_results(self):
+        calls = [{"function": {"name": n, "arguments": {}}} for n in ("read", "bash")]
+        named = name_tool_results([{"role": "assistant", "tool_calls": calls}, {"role": "tool", "content": "a"},
+                                   {"role": "tool", "content": "b"}, {"role": "user", "content": "c"}])
+        self.assertEqual([m.get("name") for m in named], [None, "read", "bash", None])
 
     def test_incomplete(self):
         for reply in (" to=self<|message|>hidden", " to=user<|mess", " to=other<|message|>unknown"):

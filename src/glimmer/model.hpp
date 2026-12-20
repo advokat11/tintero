@@ -18,6 +18,20 @@ constexpr int tap_layers[taps] = {2, 14, 26, 38, 50};
 struct Matrix {
     size_t offset;
     int cols, rows;
+    bool host = false; // offset is relative to the pinned system memory buffer
+    int type = 0;
+
+    size_t block_bytes() const {
+        int weights = 0, bytes = 0;
+        if (!strata::block_geometry(type, weights, bytes) || weights != 256)
+            throw std::logic_error("expected a 256-weight block type");
+        return bytes;
+    }
+};
+
+struct Placement {
+    size_t source, offset, size;
+    bool host;
 };
 
 struct Layer {
@@ -32,10 +46,17 @@ struct Layer {
 struct Layout {
     std::vector<Layer> blocks;
     Matrix embedding, output, norm, fc, enc_norm, selector, predecessor, successor;
-    size_t cache_size = 0;
+    std::vector<Placement> placements;
+    size_t cache_size = 0, device_size = 0, host_size = 0;
     float scale = 1, cap = 0;
+    bool mixed = false; // has matrices other than Q4_K
 
-    Layout(const strata::GgufFile& file, bool draft, int context) {
+    // Spill levels, cheapest first: 1 keeps the embedding in system memory, 2 adds the
+    // draft's selector tables (both are read a few rows at a time), and every further
+    // level moves the Q4_K matrices of one more target layer, which cross PCIe on each pass.
+    static constexpr int max_spill = 2 + layers;
+
+    Layout(const strata::GgufFile& file, bool draft, int context, int spill = 0) {
         const std::string arch = draft ? "dflash" : "muse-glimmer";
         auto meta = [&](const std::string& name) -> const strata::MetaValue& {
             auto* value = file.get(name);
@@ -65,6 +86,7 @@ struct Layout {
         const auto& pattern = meta(key + "attention.sliding_window_pattern");
         if (pattern.items.size() != size_t(count) || pattern.elem != strata::MetaType::BOOL)
             throw std::runtime_error("invalid sliding window pattern");
+        bool host = false;
         auto tensor = [&](const std::string& name, int cols, int rows = 1, int type = 0, bool base = false) {
             const auto* t = file.find(name);
             std::vector<uint64_t> shape{uint64_t(cols)};
@@ -72,13 +94,30 @@ struct Layout {
                 shape.insert(shape.end(), {2, 2});
             else if (rows > 1)
                 shape.push_back(rows);
-            if (!t || t->shape != shape || t->type != uint32_t(type))
-                throw std::runtime_error("expected Meta INT4 tensor " + name);
-            const size_t size = type == 12 ? t->elements() / 256 * 144 : t->elements() * (type == 30 ? 2 : 4);
+            // Some converters pad every shape to four dimensions.
+            auto actual = t ? t->shape : std::vector<uint64_t>{};
+            while (actual.size() > shape.size() && actual.back() == 1) actual.pop_back();
+            if (actual != shape) throw std::runtime_error("missing or misshapen tensor " + name);
+#ifndef STRATA_USE_HIP
+            // Mixed low-bit files: IQ3_S, Q5_K and Q6_K besides Q4_K.
+            if (type == 12 && (t->type == 21 || (name != "token_embd.weight" && (t->type == 13 || t->type == 14))))
+                type = t->type;
+#endif
+            int weights, block;
+            if (t->type != uint32_t(type) || !strata::block_geometry(type, weights, block))
+                throw std::runtime_error(std::string("unsupported type ") + t->type_name() + " for " + name);
+            mixed |= type != 0 && type != 12 && type != 30;
+            const size_t size = t->elements() / weights * block;
             const size_t bytes = file.file_size() - file.data_start();
             if ((file.data_start() + t->offset) % 4 || t->offset > bytes || size > bytes - t->offset)
                 throw std::runtime_error("invalid tensor extent " + name);
-            return Matrix{t->offset, cols, rows};
+            // Norms stay on the GPU even in a spilled layer.
+            const bool away = host && type != 0;
+            size_t& used = away ? host_size : device_size;
+            const size_t offset = used;
+            used += (size + 255) / 256 * 256;
+            placements.push_back({t->offset, offset, size, away});
+            return Matrix{offset, cols, rows, away, type};
         };
         norm = tensor("output_norm.weight", width);
         if (draft) {
@@ -98,22 +137,30 @@ struct Layout {
             fc = tensor("fc.weight", taps * width, width, 12);
             enc_norm = tensor("enc.output_norm.weight", width);
             selector = tensor("selector_hidden.weight", width, rank, 30);
+            host = spill >= 2;
             predecessor = tensor("selector_predecessor.weight", rank, vocab, 30);
             successor = tensor("selector_successor.weight", rank, vocab, 30);
+            host = false;
         } else {
-            require(key + "rope.freq_base_swa", theta);
-            require(key + "rope.dimension_count", head);
-            require(key + "vocab_size", vocab);
+            // Third-party conversions omit these when they match the defaults.
+            // The tensor shapes below still verify the vocabulary size.
+            for (auto [name, value] : {std::pair<const char*, double>{"rope.freq_base_swa", theta},
+                                       {"rope.dimension_count", head},
+                                       {"vocab_size", vocab}})
+                if (file.get(key + name)) require(key + name, value);
             scale = meta(key + "logit_scale").num();
             cap = meta(key + "final_logit_softcapping").num();
             if (!(scale > 0 && cap > 0 && std::isfinite(scale) && std::isfinite(cap)))
                 throw std::runtime_error("invalid logit scaling");
+            host = spill >= 1;
             embedding = tensor("token_embd.weight", width, vocab, 12);
+            host = false;
             output = tensor("output.weight", width, vocab, 12);
         }
         for (int i = 0; i < count; ++i) {
             const auto prefix = "blk." + std::to_string(i) + ".";
             Layer l{};
+            host = !draft && i >= count - (spill - 2);
             l.local = pattern.items[i].u;
             if (l.local != (draft || i % 4 != 3)) throw std::runtime_error("unexpected " + prefix + "window");
             // Leave room for a full prompt chunk without evicting any committed prefix.

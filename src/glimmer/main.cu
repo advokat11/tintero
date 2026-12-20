@@ -3,6 +3,7 @@
 #include "rdna4_attention.cuh"
 
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -43,32 +44,96 @@ template <class T> struct Buffer {
     ~Buffer() { (void)cudaFree(p); }
 };
 
+// Pinned system memory that kernels read in place over PCIe.
+struct HostBuffer {
+    uint8_t* p = nullptr;
+    explicit HostBuffer(size_t size) {
+        if (size) check(cudaHostAlloc(reinterpret_cast<void**>(&p), size, cudaHostAllocMapped));
+    }
+    HostBuffer(const HostBuffer&) = delete;
+    HostBuffer& operator=(const HostBuffer&) = delete;
+    ~HostBuffer() {
+        if (p) (void)cudaFreeHost(p);
+    }
+};
+
 struct Model {
     Layout layout;
     Buffer<uint8_t> weights;
+    HostBuffer host;
     Buffer<half> cache;
 
-    Model(const strata::GgufFile& file, bool draft, int context)
-        : layout(file, draft, context), weights(file.file_size() - file.data_start()), cache(layout.cache_size) {
-        const size_t bytes = file.file_size() - file.data_start();
+    Model(const strata::GgufFile& file, bool draft, int context, int spill)
+        : layout(file, draft, context, spill), weights(layout.device_size), host(layout.host_size),
+          cache(layout.cache_size) {
         const auto& first = *file.find("output_norm.weight");
         const auto* start = file.tensor_data(first) - first.offset;
-        check(cudaMemcpy(weights.p, start, bytes, cudaMemcpyHostToDevice));
+        for (const auto& t : layout.placements) {
+            if (t.host) std::memcpy(host.p + t.offset, start + t.source, t.size);
+            else check(cudaMemcpy(weights.p + t.offset, start + t.source, t.size, cudaMemcpyHostToDevice));
+        }
+    }
+
+    // Find the lowest spill level that fits in free VRAM. Windows overcommits silently
+    // and then pages at random, so decide up front instead of waiting for an error.
+    static int plan(const char* path, const char* assistant, int context) {
+        const strata::GgufFile file(path);
+        std::unique_ptr<strata::GgufFile> draft;
+        if (assistant) draft = std::make_unique<strata::GgufFile>(assistant);
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total));
+        // Covers working buffers, the prompt checkpoint and packing scratch. Windows reports
+        // the same free VRAM whatever other programs hold, then pages, so leave more there
+        // when speculating. Raise it when other programs need VRAM while the engine runs.
+#ifdef _WIN32
+        const size_t margin = assistant ? 1536 : 512;
+#else
+        const size_t margin = 512;
+#endif
+        const auto* value = std::getenv("TINTERO_GLIMMER_RESERVE_MB");
+        const size_t reserve = (value ? std::stoull(value) : margin) << 20;
+        for (int spill = 0; spill <= Layout::max_spill; ++spill) {
+            const Layout a(file, false, context, spill);
+            size_t need = reserve + a.device_size + a.cache_size * sizeof(half), host = a.host_size;
+            if (draft) {
+                const Layout b(*draft, true, context, spill);
+                need += b.device_size + b.cache_size * sizeof(half);
+                host += b.host_size;
+            }
+            if (need > free) continue;
+            if (spill)
+                std::cerr << "glimmer: " << (free >> 20) << " MiB of VRAM free, keeping " << (host >> 20)
+                          << " MiB of weights in system memory (" << std::max(0, spill - 2) << " of " << layers
+                          << " layers)" << std::endl;
+            return spill;
+        }
+        throw std::runtime_error("not enough free VRAM (" + std::to_string(free >> 20) +
+                                 " MiB). Close other GPU programs or lower the context");
     }
 
     void pack(bool assistant) {
         // Repack one chunk at a time so the output head needs no second full copy.
         const size_t scratch = size_t(width) * (assistant ? taps * width : ffn) / 256 * 144;
-        Buffer<PackedTile> tmp(scratch / sizeof(PackedTile));
+        Buffer<uint4> tmp(scratch / sizeof(uint4));
         auto convert = [&](Matrix m) {
             if (m.offset % alignof(PackedTile)) throw std::runtime_error("unaligned Q4_K matrix");
             const int blocks = m.cols / 256;
-            const int per_chunk = int(scratch / (blocks * 144)) / 16 * 16;
+            const size_t row = blocks * m.block_bytes();
+            const int per_chunk = int(scratch / row) / 16 * 16;
             for (int i = 0; i < m.rows; i += per_chunk) {
                 const int rows = std::min(per_chunk, m.rows - i);
-                auto* data = weights.p + m.offset + size_t(i) * blocks * 144;
-                pack_weights<<<rows / 16 * blocks, 32>>>(reinterpret_cast<uint32_t*>(data), tmp.p, blocks);
-                check(cudaMemcpyAsync(data, tmp.p, size_t(rows) * blocks * 144, cudaMemcpyDeviceToDevice));
+                auto* data = (m.host ? host.p : weights.p) + m.offset + i * row;
+                const int tiles = rows / 16 * blocks;
+#ifndef STRATA_USE_HIP
+                if (m.type == 13) pack_tile<13><<<tiles, 32>>>(data, reinterpret_cast<Tile<13>*>(tmp.p), blocks);
+                else if (m.type == 14) pack_tile<14><<<tiles, 32>>>(data, reinterpret_cast<Tile<14>*>(tmp.p), blocks);
+                else if (m.type == 21) pack_tile<21><<<tiles, 32>>>(data, reinterpret_cast<Tile<21>*>(tmp.p), blocks);
+                else
+#endif
+                    pack_weights<<<tiles, 32>>>(reinterpret_cast<uint32_t*>(data),
+                                                reinterpret_cast<PackedTile*>(tmp.p), blocks);
+                check(cudaMemcpyAsync(data, tmp.p, rows * row,
+                                      m.host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice));
             }
         };
         convert(assistant ? layout.fc : layout.output);
@@ -79,10 +144,13 @@ struct Model {
         check(cudaDeviceSynchronize());
     }
 
-    template <class T = float> const T* get(Matrix m) const { return reinterpret_cast<const T*>(weights.p + m.offset); }
+    template <class T = float> const T* get(Matrix m) const {
+        return reinterpret_cast<const T*>((m.host ? host.p : weights.p) + m.offset);
+    }
 };
 
 struct Engine {
+    const int spill;
     Model target;
     const int capacity;
     bool tensor_cores = false;
@@ -108,7 +176,8 @@ struct Engine {
     Buffer<qwen4::RankedLogit> top{batch * qwen4::shortlist};
 
     Engine(const char* path, int context, const char* assistant)
-        : target(strata::GgufFile(path), false, context), capacity(context) {
+        : spill(Model::plan(path, assistant, context)), target(strata::GgufFile(path), false, context, spill),
+          capacity(context) {
         for (int i = 0; i < layers; ++i) {
             map.offsets[i] = target.layout.blocks[i].cache;
             map.capacities[i] = target.layout.blocks[i].capacity;
@@ -126,8 +195,10 @@ struct Engine {
                                                           partial_stride);
         }
 #endif
+        if (!tensor_cores && target.layout.mixed)
+            throw std::runtime_error("IQ3_S, Q5_K and Q6_K weights need an RTX 30 series card or newer");
         if (tensor_cores) target.pack(false);
-        if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context);
+        if (assistant) draft = std::make_unique<Model>(strata::GgufFile(assistant), true, context, spill);
         if (draft && tensor_cores) draft->pack(true);
         check(cudaMemset(lattice.p, 0, sizeof(Transitions)));
         check(cudaMemset(quant.p, 0, prefill * taps * width));
@@ -186,6 +257,7 @@ struct Engine {
             int tiles = 0;
             for (auto [m, output] : products) {
                 if (m.cols != cols) throw std::logic_error("inconsistent projection input widths");
+                if (m.type != 12) continue;
                 jobs.parts[jobs.count++] = {model.get<PackedTile>(m), output, m.rows};
                 tiles += m.rows / 16;
             }
@@ -219,7 +291,27 @@ struct Engine {
 #endif
                 pack_input<N><<<(blocks + 3) / 4, dim3(32, 4), 0, stream>>>(input, quant.p, factors, cols / 32, n,
                                                                              swiglu_up);
-                projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
+                if (tiles) projection<N><<<tiles * chunks, dim3(32, 4), 0, stream>>>(jobs, quant.p, factors, cols, chunks);
+#ifndef STRATA_USE_HIP
+                // Parts of another type share the packed activations in their own launch.
+                auto other = [&]<int Type>() {
+                    Projections typed{};
+                    int count = 0;
+                    for (auto [m, output] : products) {
+                        if (m.type != Type) continue;
+                        typed.parts[typed.count++] = {model.get<PackedTile>(m), output, m.rows};
+                        count += m.rows / 16;
+                    }
+                    if (count)
+                        projection<N, ProjectionSchedule::Default, Type>
+                            <<<count * chunks, dim3(32, 4), 0, stream>>>(typed, quant.p, factors, cols, chunks);
+                };
+                if (model.layout.mixed) {
+                    other.template operator()<13>();
+                    other.template operator()<14>();
+                    other.template operator()<21>();
+                }
+#endif
             };
             if (n == 1)
                 multiply.operator()<1>();
@@ -300,7 +392,12 @@ struct Engine {
 
     void forward(Model& model, int pos, int n, int outputs, const Paths* tree = nullptr) {
         const bool proposing = &model != &target;
-        embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(target.layout.embedding), ids.p, x.p);
+        const Matrix table = target.layout.embedding;
+#ifndef STRATA_USE_HIP
+        if (table.type == 21) embed_iq3_s<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(table), ids.p, x.p);
+        else
+#endif
+            embed<<<dim3(width / 256, n), 256, 0, stream>>>(target.get<uint8_t>(table), ids.p, x.p);
         if (!proposing) rms<<<n, 256, 0, stream>>>(x.p, nullptr, x.p, epsilon);
         int tap = 0, i = 0;
         for (const Layer& l : model.layout.blocks) {
